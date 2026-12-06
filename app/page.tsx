@@ -61,7 +61,7 @@ export default function HomePage() {
   };
 
   const processQueue = useCallback(async () => {
-    if (activeCountRef.current >= 2 || queueRef.current.length === 0) return;
+    if (activeCountRef.current >= 1 || queueRef.current.length === 0) return;
 
     const nextIdx = queueRef.current.shift();
     if (nextIdx === undefined) return;
@@ -88,7 +88,17 @@ export default function HomePage() {
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Lỗi dịch");
+      if (!res.ok) {
+        if (res.status === 429 || (data.error && String(data.error).includes("429"))) {
+          // Vượt giới hạn 15 ảnh/phút của bản miễn phí -> tự động đợi 15s rồi dịch lại
+          setTimeout(() => {
+            queueRef.current.unshift(nextIdx);
+            processQueue();
+          }, 15000);
+          return;
+        }
+        throw new Error(data.error || "Lỗi dịch");
+      }
 
       const blocks: TranslationBlock[] = data.blocks || [];
       setTranslations((prev) => ({ ...prev, [nextIdx]: blocks }));
@@ -106,8 +116,11 @@ export default function HomePage() {
       setPanelErrors((prev) => ({ ...prev, [nextIdx]: msg }));
       setPanelStatus((prev) => ({ ...prev, [nextIdx]: "error" }));
     } finally {
-      activeCountRef.current -= 1;
-      processQueue();
+      // Giãn cách 4.2 giây giữa các ảnh để không vượt quá 15 ảnh/phút (Free Tier)
+      setTimeout(() => {
+        activeCountRef.current -= 1;
+        processQueue();
+      }, 4200);
     }
   }, [apiKey, panels, referer, sourceLang]);
 
