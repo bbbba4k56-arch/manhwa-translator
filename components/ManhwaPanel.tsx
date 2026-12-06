@@ -18,6 +18,7 @@ interface ManhwaPanelProps {
   isPeekingOriginal: boolean;
   blocks?: TranslationBlock[];
   status: "idle" | "translating" | "done" | "error";
+  errorMsg?: string;
   onVisible: (index: number) => void;
 }
 
@@ -28,6 +29,7 @@ export default function ManhwaPanel({
   isPeekingOriginal,
   blocks = [],
   status,
+  errorMsg,
   onVisible,
 }: ManhwaPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -76,6 +78,12 @@ export default function ManhwaPanel({
       {status === "translating" && showTranslation && (
         <div className="absolute top-2 right-2 px-2 py-1 rounded-full bg-black/70 text-[11px] text-amber-300 backdrop-blur-sm pointer-events-none">
           Đang dịch...
+        </div>
+      )}
+
+      {status === "error" && showTranslation && (
+        <div className="absolute top-2 right-2 max-w-[80%] px-2.5 py-1 rounded-lg bg-red-950/90 border border-red-700 text-[11px] text-red-200 backdrop-blur-sm pointer-events-none">
+          Lỗi dịch: {errorMsg || "Không xác định"}
         </div>
       )}
 
