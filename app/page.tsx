@@ -41,6 +41,7 @@ export default function HomePage() {
   const [panelStatus, setPanelStatus] = useState<
     Record<number, "idle" | "translating" | "done" | "error">
   >({});
+  const [panelErrors, setPanelErrors] = useState<Record<number, string>>({});
 
   // Queue & Context Memory refs
   const queueRef = useRef<number[]>([]);
@@ -100,7 +101,9 @@ export default function HomePage() {
           ...newLines,
         ].slice(-8);
       }
-    } catch {
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Lỗi dịch";
+      setPanelErrors((prev) => ({ ...prev, [nextIdx]: msg }));
       setPanelStatus((prev) => ({ ...prev, [nextIdx]: "error" }));
     } finally {
       activeCountRef.current -= 1;
@@ -266,6 +269,7 @@ export default function HomePage() {
               isPeekingOriginal={isPeekingOriginal}
               blocks={translations[idx]}
               status={panelStatus[idx] || "idle"}
+              errorMsg={panelErrors[idx]}
               onVisible={handlePanelVisible}
             />
           ))}
