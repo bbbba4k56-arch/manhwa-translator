@@ -58,6 +58,8 @@ export default function HomePage() {
   const retryCountRef = useRef<Record<number, number>>({});
   const contextMemoryRef = useRef<ContextEntry[]>([]);
   const keyCursorRef = useRef(0);
+  const lastDispatchAtRef = useRef(0);
+  const dispatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -91,9 +93,26 @@ export default function HomePage() {
     getUserKeys().length > 0 ? getUserKeys().length : serverKeyCount
   );
 
-  const processQueue = useCallback(async () => {
-    const maxConcurrent = Math.min(2, effectiveKeyCount);
-    if (activeCountRef.current >= maxConcurrent || queueRef.current.length === 0) return;
+  const processQueue = useCallback(() => {
+    const maxInFlight = Math.min(4, effectiveKeyCount * 2);
+    if (activeCountRef.current >= maxInFlight || queueRef.current.length === 0) {
+      return;
+    }
+
+    // Nhịp khởi động đều đặn: 1 key = 4.1s/lượt, 2 key = 2.05s/lượt (~29 ảnh/phút)
+    const minIntervalMs = Math.max(1000, Math.ceil(4100 / effectiveKeyCount));
+    const now = Date.now();
+    const elapsed = now - lastDispatchAtRef.current;
+
+    if (elapsed < minIntervalMs) {
+      if (!dispatchTimerRef.current) {
+        dispatchTimerRef.current = setTimeout(() => {
+          dispatchTimerRef.current = null;
+          processQueue();
+        }, minIntervalMs - elapsed);
+      }
+      return;
+    }
 
     const nextIdx = queueRef.current.shift();
     if (nextIdx === undefined) return;
@@ -105,6 +124,8 @@ export default function HomePage() {
     const panel = panels[nextIdx];
     if (!panel) return;
 
+    lastDispatchAtRef.current = Date.now();
+
     const userKeys = getUserKeys();
     const currentCursor = keyCursorRef.current;
     keyCursorRef.current += 1;
@@ -115,83 +136,76 @@ export default function HomePage() {
     activeCountRef.current += 1;
     setPanelStatus((prev) => ({ ...prev, [nextIdx]: "translating" }));
 
-    // Nếu có >= 2 key, có thể kích hoạt thêm luồng song song thứ 2
-    if (activeCountRef.current < maxConcurrent && queueRef.current.length > 0) {
+    // Lên lịch phóng ảnh tiếp theo đúng nhịp nếu vẫn còn chỗ trong pipeline
+    if (activeCountRef.current < maxInFlight && queueRef.current.length > 0) {
       processQueue();
     }
 
-    let willRetry = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/translate-panel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            imageUrl: panel.rawUrl,
+            imageBase64: panel.base64,
+            mimeType: panel.mimeType,
+            referer,
+            sourceLang,
+            context: contextMemoryRef.current.slice(-10),
+            apiKey: chosenUserKey,
+            keyIndex: currentCursor,
+          }),
+        });
 
-    try {
-      const res = await fetch("/api/translate-panel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imageUrl: panel.rawUrl,
-          imageBase64: panel.base64,
-          mimeType: panel.mimeType,
-          referer,
-          sourceLang,
-          context: contextMemoryRef.current.slice(-10),
-          apiKey: chosenUserKey,
-          keyIndex: currentCursor,
-        }),
-      });
+        const data = await res.json();
+        if (!res.ok) {
+          const errText = String(data.error || "");
+          const isTransient =
+            res.status === 429 ||
+            res.status === 503 ||
+            errText.includes("429") ||
+            errText.includes("503") ||
+            errText.includes("UNAVAILABLE") ||
+            errText.includes("high demand");
 
-      const data = await res.json();
-      if (!res.ok) {
-        const errText = String(data.error || "");
-        const isTransient =
-          res.status === 429 ||
-          res.status === 503 ||
-          errText.includes("429") ||
-          errText.includes("503") ||
-          errText.includes("UNAVAILABLE") ||
-          errText.includes("high demand");
-
-        const retries = retryCountRef.current[nextIdx] || 0;
-        if (isTransient && retries < 3) {
-          retryCountRef.current[nextIdx] = retries + 1;
-          willRetry = true;
-          const waitMs = res.status === 429 ? 12000 : 4000;
-          setTimeout(() => {
-            queueRef.current.unshift(nextIdx);
-            processQueue();
-          }, waitMs);
-          return;
+          const retries = retryCountRef.current[nextIdx] || 0;
+          if (isTransient && retries < 3) {
+            retryCountRef.current[nextIdx] = retries + 1;
+            const waitMs = res.status === 429 ? 10000 : 3000;
+            setTimeout(() => {
+              queueRef.current.unshift(nextIdx);
+              processQueue();
+            }, waitMs);
+            return;
+          }
+          throw new Error(data.error || "Lỗi dịch");
         }
-        throw new Error(data.error || "Lỗi dịch");
-      }
 
-      const blocks: TranslationBlock[] = data.blocks || [];
-      doneSetRef.current.add(nextIdx);
-      setTranslations((prev) => ({ ...prev, [nextIdx]: blocks }));
-      setPanelStatus((prev) => ({ ...prev, [nextIdx]: "done" }));
+        const blocks: TranslationBlock[] = data.blocks || [];
+        doneSetRef.current.add(nextIdx);
+        setTranslations((prev) => ({ ...prev, [nextIdx]: blocks }));
+        setPanelStatus((prev) => ({ ...prev, [nextIdx]: "done" }));
 
-      const newEntries: ContextEntry[] = blocks
-        .filter((b) => b.translated)
-        .map((b) => ({ original: b.original, translated: b.translated }));
+        const newEntries: ContextEntry[] = blocks
+          .filter((b) => b.translated)
+          .map((b) => ({ original: b.original, translated: b.translated }));
 
-      if (newEntries.length > 0) {
-        contextMemoryRef.current = [
-          ...contextMemoryRef.current,
-          ...newEntries,
-        ].slice(-10);
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Lỗi dịch";
-      setPanelErrors((prev) => ({ ...prev, [nextIdx]: msg }));
-      setPanelStatus((prev) => ({ ...prev, [nextIdx]: "error" }));
-    } finally {
-      // API đã mất ~2.5-3s xử lý, nên chỉ cần nghỉ thêm 1.2s là vừa khít 4s/lần cho mỗi Key.
-      // Với 2 Key chạy 2 luồng song song => trung bình chỉ ~2 giây/ảnh (~25-30 ảnh/phút)!
-      const delayMs = willRetry ? 2500 : 1200;
-
-      setTimeout(() => {
+        if (newEntries.length > 0) {
+          contextMemoryRef.current = [
+            ...contextMemoryRef.current,
+            ...newEntries,
+          ].slice(-10);
+        }
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Lỗi dịch";
+        setPanelErrors((prev) => ({ ...prev, [nextIdx]: msg }));
+        setPanelStatus((prev) => ({ ...prev, [nextIdx]: "error" }));
+      } finally {
         activeCountRef.current -= 1;
         processQueue();
-      }, delayMs);
-    }
+      }
+    })();
   }, [effectiveKeyCount, getUserKeys, panels, referer, sourceLang]);
 
   // Tự động xếp hàng dịch trước toàn bộ chương ngay khi mở truyện
@@ -238,6 +252,11 @@ export default function HomePage() {
     doneSetRef.current = new Set();
     retryCountRef.current = {};
     contextMemoryRef.current = [];
+    lastDispatchAtRef.current = 0;
+    if (dispatchTimerRef.current) {
+      clearTimeout(dispatchTimerRef.current);
+      dispatchTimerRef.current = null;
+    }
   };
 
   const hasAnyKey = getUserKeys().length > 0 || serverKeyCount > 0;
