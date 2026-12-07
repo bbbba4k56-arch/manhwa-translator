@@ -90,18 +90,23 @@ export default function ManhwaPanel({
       {showTranslation &&
         blocks.map((block, bIdx) => {
           const [ymin, xmin, ymax, xmax] = block.box_2d;
-          const topPct = (ymin / 1000) * 100;
-          const leftPct = (xmin / 1000) * 100;
-          const heightPct = Math.max(((ymax - ymin) / 1000) * 100, 2);
-          const widthPct = Math.max(((xmax - xmin) / 1000) * 100, 4);
+          // Nới nhẹ khung che thêm ~1.5% mỗi chiều để che kín các nét chữ gốc ở rìa
+          const padY = 1.2;
+          const padX = 1.5;
+          const topPct = Math.max(0, (ymin / 1000) * 100 - padY);
+          const leftPct = Math.max(0, (xmin / 1000) * 100 - padX);
+          const rawHeight = Math.max(((ymax - ymin) / 1000) * 100, 2);
+          const rawWidth = Math.max(((xmax - xmin) / 1000) * 100, 4);
+          const heightPct = Math.min(100 - topPct, rawHeight + padY * 2);
+          const widthPct = Math.min(100 - leftPct, rawWidth + padX * 2);
 
           // Tính font-size ước lượng vừa khít hộp thoại
           const boxPxW = (widthPct / 100) * (imgSize.width || 390);
           const boxPxH = (heightPct / 100) * (imgSize.height || 600);
           const area = boxPxW * boxPxH;
           const charCount = Math.max(block.translated.length, 1);
-          const estimatedFont = Math.sqrt(area / (charCount * 1.35));
-          const fontSize = Math.max(9, Math.min(18, Math.floor(estimatedFont)));
+          const estimatedFont = Math.sqrt(area / (charCount * 1.4));
+          const fontSize = Math.max(9, Math.min(17, Math.floor(estimatedFont)));
 
           return (
             <div
@@ -116,7 +121,7 @@ export default function ManhwaPanel({
                 fontSize: `${fontSize}px`,
                 lineHeight: 1.2,
               }}
-              className={`absolute flex items-center justify-center text-center font-semibold p-1 rounded-sm transition-opacity duration-150 pointer-events-none overflow-hidden ${
+              className={`absolute flex items-center justify-center text-center font-semibold p-1.5 rounded-md transition-opacity duration-150 pointer-events-none overflow-hidden ${
                 isPeekingOriginal ? "opacity-0" : "opacity-100"
               }`}
             >
