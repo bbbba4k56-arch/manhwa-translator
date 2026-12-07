@@ -55,6 +55,7 @@ export default function HomePage() {
   const activeCountRef = useRef(0);
   const queuedSetRef = useRef<Set<number>>(new Set());
   const doneSetRef = useRef<Set<number>>(new Set());
+  const retryCountRef = useRef<Record<number, number>>({});
   const contextMemoryRef = useRef<ContextEntry[]>([]);
   const keyCursorRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -91,7 +92,8 @@ export default function HomePage() {
   );
 
   const processQueue = useCallback(async () => {
-    if (activeCountRef.current >= 1 || queueRef.current.length === 0) return;
+    const maxConcurrent = Math.min(2, effectiveKeyCount);
+    if (activeCountRef.current >= maxConcurrent || queueRef.current.length === 0) return;
 
     const nextIdx = queueRef.current.shift();
     if (nextIdx === undefined) return;
@@ -113,7 +115,12 @@ export default function HomePage() {
     activeCountRef.current += 1;
     setPanelStatus((prev) => ({ ...prev, [nextIdx]: "translating" }));
 
-    let hitRateLimit = false;
+    // Nếu có >= 2 key, có thể kích hoạt thêm luồng song song thứ 2
+    if (activeCountRef.current < maxConcurrent && queueRef.current.length > 0) {
+      processQueue();
+    }
+
+    let willRetry = false;
 
     try {
       const res = await fetch("/api/translate-panel", {
@@ -133,15 +140,24 @@ export default function HomePage() {
 
       const data = await res.json();
       if (!res.ok) {
-        if (
+        const errText = String(data.error || "");
+        const isTransient =
           res.status === 429 ||
-          (data.error && String(data.error).includes("429"))
-        ) {
-          hitRateLimit = true;
+          res.status === 503 ||
+          errText.includes("429") ||
+          errText.includes("503") ||
+          errText.includes("UNAVAILABLE") ||
+          errText.includes("high demand");
+
+        const retries = retryCountRef.current[nextIdx] || 0;
+        if (isTransient && retries < 3) {
+          retryCountRef.current[nextIdx] = retries + 1;
+          willRetry = true;
+          const waitMs = res.status === 429 ? 12000 : 4000;
           setTimeout(() => {
             queueRef.current.unshift(nextIdx);
             processQueue();
-          }, 12000);
+          }, waitMs);
           return;
         }
         throw new Error(data.error || "Lỗi dịch");
@@ -167,10 +183,10 @@ export default function HomePage() {
       setPanelErrors((prev) => ({ ...prev, [nextIdx]: msg }));
       setPanelStatus((prev) => ({ ...prev, [nextIdx]: "error" }));
     } finally {
-      // Giãn cách tự động theo số lượng API Key (1 key = 4.2s, 2 key = 2.1s...)
-      const delayMs = hitRateLimit
-        ? 4200
-        : Math.max(1200, Math.ceil(4200 / effectiveKeyCount));
+      // Giãn cách tự động theo số lượng API Key (1 key = 4.2s, 2 key = 2.1s)
+      const delayMs = willRetry
+        ? 3000
+        : Math.max(1500, Math.ceil(4200 / effectiveKeyCount));
 
       setTimeout(() => {
         activeCountRef.current -= 1;
@@ -221,6 +237,7 @@ export default function HomePage() {
     activeCountRef.current = 0;
     queuedSetRef.current = new Set();
     doneSetRef.current = new Set();
+    retryCountRef.current = {};
     contextMemoryRef.current = [];
   };
 
