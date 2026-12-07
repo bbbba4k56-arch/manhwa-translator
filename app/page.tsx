@@ -94,7 +94,7 @@ export default function HomePage() {
   );
 
   const processQueue = useCallback(() => {
-    const maxInFlight = Math.min(4, effectiveKeyCount * 2);
+    const maxInFlight = Math.min(8, effectiveKeyCount * 4);
     if (activeCountRef.current >= maxInFlight || queueRef.current.length === 0) {
       return;
     }
