@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  CheckCircle2,
   Eye,
   EyeOff,
   ImagePlus,
@@ -19,10 +20,16 @@ interface PanelItem {
   mimeType?: string;
 }
 
+interface ContextEntry {
+  original: string;
+  translated: string;
+}
+
 export default function HomePage() {
   const [url, setUrl] = useState("");
   const [sourceLang, setSourceLang] = useState<"auto" | "en" | "ko">("auto");
   const [apiKey, setApiKey] = useState("");
+  const [serverKeyCount, setServerKeyCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -46,13 +53,24 @@ export default function HomePage() {
   // Queue & Context Memory refs
   const queueRef = useRef<number[]>([]);
   const activeCountRef = useRef(0);
-  const startedSetRef = useRef<Set<number>>(new Set());
-  const contextMemoryRef = useRef<string[]>([]);
+  const queuedSetRef = useRef<Set<number>>(new Set());
+  const doneSetRef = useRef<Set<number>>(new Set());
+  const contextMemoryRef = useRef<ContextEntry[]>([]);
+  const keyCursorRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const savedKey = localStorage.getItem("gemini_api_key");
     if (savedKey) setApiKey(savedKey);
+
+    fetch("/api/translate-panel")
+      .then((r) => r.json())
+      .then((d) => {
+        if (typeof d.serverKeyCount === "number") {
+          setServerKeyCount(d.serverKeyCount);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   const saveApiKey = (val: string) => {
@@ -60,17 +78,42 @@ export default function HomePage() {
     localStorage.setItem("gemini_api_key", val);
   };
 
+  const getUserKeys = useCallback(() => {
+    return apiKey
+      .split(",")
+      .map((k) => k.trim())
+      .filter(Boolean);
+  }, [apiKey]);
+
+  const effectiveKeyCount = Math.max(
+    1,
+    getUserKeys().length > 0 ? getUserKeys().length : serverKeyCount
+  );
+
   const processQueue = useCallback(async () => {
     if (activeCountRef.current >= 1 || queueRef.current.length === 0) return;
 
     const nextIdx = queueRef.current.shift();
     if (nextIdx === undefined) return;
+    if (doneSetRef.current.has(nextIdx)) {
+      processQueue();
+      return;
+    }
 
     const panel = panels[nextIdx];
     if (!panel) return;
 
+    const userKeys = getUserKeys();
+    const currentCursor = keyCursorRef.current;
+    keyCursorRef.current += 1;
+
+    const chosenUserKey =
+      userKeys.length > 0 ? userKeys[currentCursor % userKeys.length] : "";
+
     activeCountRef.current += 1;
     setPanelStatus((prev) => ({ ...prev, [nextIdx]: "translating" }));
+
+    let hitRateLimit = false;
 
     try {
       const res = await fetch("/api/translate-panel", {
@@ -82,73 +125,111 @@ export default function HomePage() {
           mimeType: panel.mimeType,
           referer,
           sourceLang,
-          context: contextMemoryRef.current.slice(-8),
-          apiKey,
+          context: contextMemoryRef.current.slice(-10),
+          apiKey: chosenUserKey,
+          keyIndex: currentCursor,
         }),
       });
 
       const data = await res.json();
       if (!res.ok) {
-        if (res.status === 429 || (data.error && String(data.error).includes("429"))) {
-          // Vượt giới hạn 15 ảnh/phút của bản miễn phí -> tự động đợi 15s rồi dịch lại
+        if (
+          res.status === 429 ||
+          (data.error && String(data.error).includes("429"))
+        ) {
+          hitRateLimit = true;
           setTimeout(() => {
             queueRef.current.unshift(nextIdx);
             processQueue();
-          }, 15000);
+          }, 12000);
           return;
         }
         throw new Error(data.error || "Lỗi dịch");
       }
 
       const blocks: TranslationBlock[] = data.blocks || [];
+      doneSetRef.current.add(nextIdx);
       setTranslations((prev) => ({ ...prev, [nextIdx]: blocks }));
       setPanelStatus((prev) => ({ ...prev, [nextIdx]: "done" }));
 
-      const newLines = blocks.map((b) => b.translated).filter(Boolean);
-      if (newLines.length > 0) {
+      const newEntries: ContextEntry[] = blocks
+        .filter((b) => b.translated)
+        .map((b) => ({ original: b.original, translated: b.translated }));
+
+      if (newEntries.length > 0) {
         contextMemoryRef.current = [
           ...contextMemoryRef.current,
-          ...newLines,
-        ].slice(-8);
+          ...newEntries,
+        ].slice(-10);
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Lỗi dịch";
       setPanelErrors((prev) => ({ ...prev, [nextIdx]: msg }));
       setPanelStatus((prev) => ({ ...prev, [nextIdx]: "error" }));
     } finally {
-      // Giãn cách 4.2 giây giữa các ảnh để không vượt quá 15 ảnh/phút (Free Tier)
+      // Giãn cách tự động theo số lượng API Key (1 key = 4.2s, 2 key = 2.1s...)
+      const delayMs = hitRateLimit
+        ? 4200
+        : Math.max(1200, Math.ceil(4200 / effectiveKeyCount));
+
       setTimeout(() => {
         activeCountRef.current -= 1;
         processQueue();
-      }, 4200);
+      }, delayMs);
     }
-  }, [apiKey, panels, referer, sourceLang]);
+  }, [effectiveKeyCount, getUserKeys, panels, referer, sourceLang]);
 
+  // Tự động xếp hàng dịch trước toàn bộ chương ngay khi mở truyện
+  useEffect(() => {
+    if (!isReading || !showTranslation || panels.length === 0) return;
+    if (getUserKeys().length === 0 && serverKeyCount === 0) return;
+
+    for (let i = 0; i < panels.length; i++) {
+      if (!queuedSetRef.current.has(i) && !doneSetRef.current.has(i)) {
+        queuedSetRef.current.add(i);
+        queueRef.current.push(i);
+      }
+    }
+    processQueue();
+  }, [isReading, showTranslation, panels, getUserKeys, serverKeyCount, processQueue]);
+
+  // Nếu người dùng cuộn tới ảnh chưa dịch xong, ưu tiên đẩy lên đầu hàng đợi
   const handlePanelVisible = useCallback(
     (index: number) => {
-      if (!showTranslation || !apiKey) return;
-      if (startedSetRef.current.has(index)) return;
+      if (!showTranslation) return;
+      if (getUserKeys().length === 0 && serverKeyCount === 0) return;
+      if (doneSetRef.current.has(index)) return;
 
-      startedSetRef.current.add(index);
-      queueRef.current.push(index);
+      const pos = queueRef.current.indexOf(index);
+      if (pos > 0) {
+        queueRef.current.splice(pos, 1);
+        queueRef.current.unshift(index);
+      } else if (pos === -1 && !queuedSetRef.current.has(index)) {
+        queuedSetRef.current.add(index);
+        queueRef.current.unshift(index);
+      }
       processQueue();
     },
-    [apiKey, processQueue, showTranslation]
+    [getUserKeys, processQueue, serverKeyCount, showTranslation]
   );
 
   const resetReaderState = () => {
     setTranslations({});
     setPanelStatus({});
+    setPanelErrors({});
     queueRef.current = [];
     activeCountRef.current = 0;
-    startedSetRef.current = new Set();
+    queuedSetRef.current = new Set();
+    doneSetRef.current = new Set();
     contextMemoryRef.current = [];
   };
+
+  const hasAnyKey = getUserKeys().length > 0 || serverKeyCount > 0;
 
   const handleStartReading = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
-    if (!apiKey.trim()) {
+    if (!hasAnyKey) {
       setError("Vui lòng nhập Gemini API Key trước.");
       return;
     }
@@ -191,7 +272,7 @@ export default function HomePage() {
   const handleLocalFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    if (!apiKey.trim()) {
+    if (!hasAnyKey) {
       setError("Vui lòng nhập Gemini API Key trước khi chọn ảnh.");
       return;
     }
@@ -222,6 +303,8 @@ export default function HomePage() {
     setShowToolbar(true);
   };
 
+  const doneCount = Object.values(panelStatus).filter((s) => s === "done").length;
+
   if (isReading) {
     return (
       <div
@@ -247,7 +330,7 @@ export default function HomePage() {
             </button>
 
             <span className="text-xs text-zinc-400">
-              Giữ màn hình để soi bản gốc
+              Đã dịch {doneCount}/{panels.length} ảnh
             </span>
 
             <button
@@ -302,7 +385,7 @@ export default function HomePage() {
             Manhwa AI Translator
           </h1>
           <p className="text-sm text-zinc-400">
-            Cuộn tới đâu dịch tới đó — tối ưu cho iPhone
+            Tự động dịch trước cả chương — tối ưu cho iPhone
           </p>
         </div>
 
@@ -343,11 +426,21 @@ export default function HomePage() {
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-zinc-300">
-              Gemini API Key (lưu trên máy bạn)
+              Gemini API Key (nhập nhiều key cách nhau bằng dấu phẩy)
             </label>
+            {serverKeyCount > 0 && (
+              <div className="flex items-center gap-1.5 text-[11px] text-emerald-400 bg-emerald-950/40 border border-emerald-900/60 rounded-lg px-2.5 py-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                Đã gắn sẵn {serverKeyCount} API Key trên Vercel (có thể bỏ trống ô dưới)
+              </div>
+            )}
             <input
               type="password"
-              placeholder="AIza..."
+              placeholder={
+                serverKeyCount > 0
+                  ? "Để trống để dùng Key đã cài trên Vercel..."
+                  : "Key1, Key2..."
+              }
               value={apiKey}
               onChange={(e) => saveApiKey(e.target.value)}
               className="w-full rounded-xl bg-zinc-950 border border-zinc-800 px-3.5 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-amber-500"
