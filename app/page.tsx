@@ -183,10 +183,9 @@ export default function HomePage() {
       setPanelErrors((prev) => ({ ...prev, [nextIdx]: msg }));
       setPanelStatus((prev) => ({ ...prev, [nextIdx]: "error" }));
     } finally {
-      // Giãn cách tự động theo số lượng API Key (1 key = 4.2s, 2 key = 2.1s)
-      const delayMs = willRetry
-        ? 3000
-        : Math.max(1500, Math.ceil(4200 / effectiveKeyCount));
+      // API đã mất ~2.5-3s xử lý, nên chỉ cần nghỉ thêm 1.2s là vừa khít 4s/lần cho mỗi Key.
+      // Với 2 Key chạy 2 luồng song song => trung bình chỉ ~2 giây/ảnh (~25-30 ảnh/phút)!
+      const delayMs = willRetry ? 2500 : 1200;
 
       setTimeout(() => {
         activeCountRef.current -= 1;
